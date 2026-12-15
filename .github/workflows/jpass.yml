@@ -1,0 +1,244 @@
+name: jpass sync and publish
+
+# Keeps master an exact mirror of upstream, replays the jpass commits on top of
+# it as the jpass branch, tests the result and publishes ghcr.io/jpar99/jpass.
+# Anything that needs a person opens (or comments on) one issue and stops.
+
+# yamllint disable-line rule:truthy
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build and publish even if the image for this commit exists
+        type: boolean
+        default: false
+  push:
+    branches: [jpass]
+    paths:
+      - jpass/**
+      - .github/workflows/jpass.yml
+      - server/src/license.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jpass-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/jhaals/yopass.git
+  IMAGE: ghcr.io/jpar99/jpass
+  # Tests that assert upstream's unlicensed behaviour, which jpass removes on
+  # purpose. The smoke test checks the opposite on the built image.
+  SKIP_TESTS: >-
+    --skip business_flags_without_a_license_refuse_to_start
+    --skip startup_errors_never_echo_credentials
+
+jobs:
+  check:
+    name: Check for upstream changes
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.compare.outputs.run }}
+    steps:
+      - name: Compare upstream master with the fork's
+        id: compare
+        env:
+          EVENT: ${{ github.event_name }}
+          FORK: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          upstream=$(git ls-remote "$UPSTREAM" refs/heads/master | cut -f1)
+          fork=$(git ls-remote "$FORK" refs/heads/master | cut -f1)
+          echo "upstream master: $upstream"
+          echo "fork master:     $fork"
+          # A scheduled run with nothing new stops here; any other run goes on.
+          if [ "$EVENT" = schedule ] && [ "$upstream" = "$fork" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync:
+    name: Sync with upstream
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+      packages: read
+    outputs:
+      sha: ${{ steps.push.outputs.sha }}
+      tag: ${{ steps.push.outputs.tag }}
+      build: ${{ steps.exists.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: jpass
+          fetch-depth: 0
+          # Pushing commits that touch .github/workflows needs a token with the
+          # workflow scope; the built-in token is refused for those.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream
+        run: |
+          git config user.name "jpass sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream master
+          git fetch --no-tags origin master
+          echo "upstream master: $(git rev-parse upstream/master)"
+          echo "fork master:     $(git rev-parse origin/master)"
+
+      - name: Stop if upstream changed its license
+        env:
+          ACCEPTED: ${{ vars.ACCEPT_LICENSE_CHANGE }}
+        run: |
+          set -euo pipefail
+          head -n 3 <(git show upstream/master:LICENSE) | grep -q "Apache License" || {
+            echo "::error::upstream LICENSE is no longer Apache 2.0"; exit 1; }
+          changed=$(git diff --name-only origin/master upstream/master \
+            | grep -iE '(^|/)(licen[cs]e|copying|notice)([-_.][^/]*)?$' \
+            | grep -vE '\.(rs|pem|ts|tsx|json)$' || true)
+          target=$(git rev-parse upstream/master)
+          if [ -n "$changed" ] && [ "$ACCEPTED" != "$target" ]; then
+            echo "::error::upstream changed licensing files: $changed"
+            echo "Read the new terms. If they still allow jpass, set the repository"
+            echo "variable ACCEPT_LICENSE_CHANGE to $target and run this workflow again."
+            exit 1
+          fi
+
+      - name: Rebase jpass onto upstream
+        run: |
+          set -euo pipefail
+          echo "jpass commits:"
+          git log --oneline origin/master..HEAD
+          if ! git rebase --onto upstream/master origin/master; then
+            git rebase --abort
+            echo "::error::the jpass commits no longer apply to upstream master; rebase by hand"
+            exit 1
+          fi
+
+      - name: Set up Rust
+        working-directory: server
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Clippy
+        working-directory: server
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        working-directory: server
+        run: |
+          read -ra skip <<< "$SKIP_TESTS"
+          cargo test --locked -- "${skip[@]}"
+
+      - name: Push master and jpass
+        id: push
+        run: |
+          set -euo pipefail
+          git push origin upstream/master:refs/heads/master
+          git push --force-with-lease=jpass:"$(git rev-parse origin/jpass)" origin HEAD:jpass
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${sha::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Keep upstream's own workflows switched off
+        # They publish to upstream's Docker Hub and website, which this fork
+        # cannot and should not do; new ones are caught here as they appear.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow list --all --json path,state \
+            --jq '.[] | select(.state == "active") | select(.path != ".github/workflows/jpass.yml") | .path' \
+          | while read -r path; do
+            echo "disabling $path"
+            gh workflow disable "$(basename "$path")" || true
+          done
+
+      - name: Is this commit published already?
+        id: exists
+        env:
+          TAG: ${{ steps.push.outputs.tag }}
+          FORCE: ${{ github.event_name == 'push' || inputs.rebuild == true }}
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "$IMAGE:$TAG exists; nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  image:
+    name: Build and test image (${{ matrix.arch }})
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+      - name: Build upstream image
+        run: docker build --build-arg VERSION="jpass-${{ needs.sync.outputs.sha }}" -t jpass-upstream .
+      - name: Build jpass image
+        run: docker build -f jpass/Dockerfile --build-arg BASE_IMAGE=jpass-upstream -t "$IMAGE:${{ needs.sync.outputs.tag }}-${{ matrix.arch }}" .
+      - name: Smoke test
+        run: jpass/smoke-test.sh "$IMAGE:${{ needs.sync.outputs.tag }}-${{ matrix.arch }}"
+      - name: Push
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:${{ needs.sync.outputs.tag }}-${{ matrix.arch }}"
+
+  publish:
+    name: Publish multi-arch image
+    needs: [sync, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Tag latest
+        env:
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" \
+            "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          docker buildx imagetools inspect "$IMAGE:latest"
+
+  report:
+    name: Report a failure
+    needs: [check, sync, image, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the sync issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="jpass sync needs attention"
+          body="The run at $RUN failed. The last published image is unchanged. Open the run to see which step stopped: a license change, a rebase conflict, a test, or the smoke test."
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
