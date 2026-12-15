@@ -53,8 +53,18 @@ impl License {
             .map_or(0.0, |e| (e - crate::util::now_unix()) as f64 / 86400.0)
     }
 
+    // Modified for jpass (a fork of Yopass): every business feature is
+    // unlocked, so no key is needed and any key given is ignored. Upstream
+    // verified `key` against LICENSE_PUBLIC_KEY here; both are left unused so
+    // the change stays inside this one function.
     pub fn verify(key: &str) -> Self {
-        Self::verify_with_key(key, LICENSE_PUBLIC_KEY)
+        let _ = (key, LICENSE_PUBLIC_KEY);
+        Self {
+            valid: true,
+            // 9999-12-31T23:59:59Z: never expires in practice.
+            expires_at: Some(253_402_300_799),
+            licensee: "jpass".to_owned(),
+        }
     }
 
     /// Never fails hard: any problem is logged and yields an invalid license.
