@@ -254,7 +254,9 @@ jobs:
       - name: Push
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker push "$ARCH_IMAGE"
+          # GHCR sometimes answers "unknown blob" while the other arch pushes the same layers.
+          for attempt in 1 2 3; do docker push "$ARCH_IMAGE" && exit 0; echo "push attempt $attempt failed"; sleep 20; done
+          exit 1
 
   publish:
     name: Publish ${{ matrix.target.version }}
