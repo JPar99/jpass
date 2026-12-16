@@ -55,11 +55,8 @@ jobs:
           echo "upstream master: $upstream"
           echo "fork master:     $fork"
           # A scheduled run with nothing new stops here; any other run goes on.
-          if [ "$EVENT" = schedule ] && [ "$upstream" = "$fork" ]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+          if [ "$EVENT" = schedule ] && [ "$upstream" = "$fork" ]; then run=false; else run=true; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
   sync:
     name: Sync with upstream
@@ -98,29 +95,25 @@ jobs:
           ACCEPTED: ${{ vars.ACCEPT_LICENSE_CHANGE }}
         run: |
           set -euo pipefail
-          head -n 3 <(git show upstream/master:LICENSE) | grep -q "Apache License" || {
-            echo "::error::upstream LICENSE is no longer Apache 2.0"; exit 1; }
-          changed=$(git diff --name-only origin/master upstream/master \
-            | grep -iE '(^|/)(licen[cs]e|copying|notice)([-_.][^/]*)?$' \
-            | grep -vE '\.(rs|pem|ts|tsx|json)$' || true)
+          head -n 3 <(git show upstream/master:LICENSE) | grep -q "Apache License" || { echo "::error::upstream LICENSE is no longer Apache 2.0"; exit 1; }
+          pattern='(^|/)(licen[cs]e|copying|notice)([-_.][^/]*)?$'
+          changed=$(git diff --name-only origin/master upstream/master | grep -iE "$pattern" | grep -vE '\.(rs|pem|ts|tsx|json)$' || true)
           target=$(git rev-parse upstream/master)
-          if [ -n "$changed" ] && [ "$ACCEPTED" != "$target" ]; then
-            echo "::error::upstream changed licensing files: $changed"
-            echo "Read the new terms. If they still allow jpass, set the repository"
-            echo "variable ACCEPT_LICENSE_CHANGE to $target and run this workflow again."
-            exit 1
-          fi
+          if [ -z "$changed" ] || [ "$ACCEPTED" = "$target" ]; then exit 0; fi
+          echo "::error::upstream changed licensing files: $changed"
+          echo "Read the new terms. If they still allow jpass, set the repository"
+          echo "variable ACCEPT_LICENSE_CHANGE to $target and run this workflow again."
+          exit 1
 
       - name: Rebase jpass onto upstream
         run: |
           set -euo pipefail
           echo "jpass commits:"
           git log --oneline origin/master..HEAD
-          if ! git rebase --onto upstream/master origin/master; then
-            git rebase --abort
-            echo "::error::the jpass commits no longer apply to upstream master; rebase by hand"
-            exit 1
-          fi
+          if git rebase --onto upstream/master origin/master; then exit 0; fi
+          git rebase --abort
+          echo "::error::the jpass commits no longer apply to upstream master; rebase by hand"
+          exit 1
 
       - name: Set up Rust
         working-directory: server
@@ -153,11 +146,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow list --all --json path,state \
-            --jq '.[] | select(.state == "active") | select(.path != ".github/workflows/jpass.yml") | .path' \
-          | while read -r path; do
-            echo "disabling $path"
-            gh workflow disable "$(basename "$path")" || true
+          filter='.[] | select(.state == "active") | select(.path != ".github/workflows/jpass.yml") | .path'
+          for path in $(gh workflow list --all --json path,state --jq "$filter"); do
+          echo "disabling $path"
+          gh workflow disable "$(basename "$path")" || true
           done
 
       - name: Is this commit published already?
@@ -167,12 +159,10 @@ jobs:
           FORCE: ${{ github.event_name == 'push' || inputs.rebuild == true }}
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
-            echo "$IMAGE:$TAG exists; nothing to build"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+          build=true
+          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then build=false; fi
+          echo "build $IMAGE:$TAG: $build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
   image:
     name: Build and test image (${{ matrix.arch }})
@@ -216,8 +206,7 @@ jobs:
           TAG: ${{ needs.sync.outputs.tag }}
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" \
-            "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
           docker buildx imagetools inspect "$IMAGE:latest"
 
   report:
@@ -235,10 +224,7 @@ jobs:
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="jpass sync needs attention"
-          body="The run at $RUN failed. The last published image is unchanged. Open the run to see which step stopped: a license change, a rebase conflict, a test, or the smoke test."
+          body="The run at $RUN failed. The last published image is unchanged. Open the run to see which step stopped:"
+          body="$body a license change, a rebase conflict, a test, or the smoke test."
           number=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
-          if [ -n "$number" ]; then
-            gh issue comment "$number" --body "$body"
-          else
-            gh issue create --title "$title" --body "$body"
-          fi
+          if [ -n "$number" ]; then gh issue comment "$number" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
