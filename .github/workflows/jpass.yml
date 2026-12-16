@@ -1,8 +1,10 @@
 name: jpass sync and publish
 
-# Keeps master an exact mirror of upstream, replays the jpass commits on top of
-# it as the jpass branch, tests the result and publishes ghcr.io/jpar99/jpass.
-# Anything that needs a person opens (or comments on) one issue and stops.
+# Keeps master an exact mirror of upstream and replays the jpass commits on top
+# of it twice: on upstream master (the jpass branch, published as next) and on
+# upstream's newest release (the release branch, published as X.Y.Z-jpass.N and
+# latest, with a git tag and a GitHub release). Anything that needs a person
+# opens (or comments on) one issue and stops.
 
 # yamllint disable-line rule:truthy
 on:
@@ -11,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       rebuild:
-        description: Build and publish even if the image for this commit exists
+        description: Rebuild next even if its image exists (releases are built when their content changes)
         type: boolean
         default: false
   push:
@@ -43,8 +45,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.compare.outputs.run }}
+      release: ${{ steps.compare.outputs.release }}
     steps:
-      - name: Compare upstream master with the fork's
+      - name: Compare upstream with the fork
         id: compare
         env:
           EVENT: ${{ github.event_name }}
@@ -52,11 +55,16 @@ jobs:
         run: |
           upstream=$(git ls-remote "$UPSTREAM" refs/heads/master | cut -f1)
           fork=$(git ls-remote "$FORK" refs/heads/master | cut -f1)
+          release=$(git ls-remote --tags --refs "$UPSTREAM" | sed 's|.*refs/tags/||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          built=$(git ls-remote --tags --refs "$FORK" | sed 's|.*refs/tags/||' | grep -cF "$release-jpass." || true)
           echo "upstream master: $upstream"
           echo "fork master:     $fork"
+          echo "newest upstream release: $release (jpass builds of it: $built)"
           # A scheduled run with nothing new stops here; any other run goes on.
-          if [ "$EVENT" = schedule ] && [ "$upstream" = "$fork" ]; then run=false; else run=true; fi
+          run=true
+          if [ "$EVENT" = schedule ] && [ "$upstream" = "$fork" ] && [ "$built" -gt 0 ]; then run=false; fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
 
   sync:
     name: Sync with upstream
@@ -68,9 +76,10 @@ jobs:
       actions: write
       packages: read
     outputs:
-      sha: ${{ steps.push.outputs.sha }}
-      tag: ${{ steps.push.outputs.tag }}
-      build: ${{ steps.exists.outputs.build }}
+      targets: ${{ steps.targets.outputs.targets }}
+    env:
+      RELEASE: ${{ needs.check.outputs.release }}
+      RELEASE_DIR: ${{ github.workspace }}/../release
     steps:
       - uses: actions/checkout@v7
         with:
@@ -85,7 +94,7 @@ jobs:
           git config user.name "jpass sync"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "$UPSTREAM"
-          git fetch --no-tags upstream master
+          git fetch --no-tags upstream master "refs/tags/$RELEASE:refs/tags/$RELEASE"
           git fetch --no-tags origin master
           echo "upstream master: $(git rev-parse upstream/master)"
           echo "fork master:     $(git rev-parse origin/master)"
@@ -95,7 +104,9 @@ jobs:
           ACCEPTED: ${{ vars.ACCEPT_LICENSE_CHANGE }}
         run: |
           set -euo pipefail
-          head -n 3 <(git show upstream/master:LICENSE) | grep -q "Apache License" || { echo "::error::upstream LICENSE is no longer Apache 2.0"; exit 1; }
+          for ref in upstream/master "$RELEASE"; do
+          head -n 3 <(git show "$ref:LICENSE") | grep -q "Apache License" || { echo "::error::upstream LICENSE at $ref is no longer Apache 2.0"; exit 1; }
+          done
           pattern='(^|/)(licen[cs]e|copying|notice)([-_.][^/]*)?$'
           changed=$(git diff --name-only origin/master upstream/master | grep -iE "$pattern" | grep -vE '\.(rs|pem|ts|tsx|json)$' || true)
           target=$(git rev-parse upstream/master)
@@ -105,7 +116,7 @@ jobs:
           echo "variable ACCEPT_LICENSE_CHANGE to $target and run this workflow again."
           exit 1
 
-      - name: Rebase jpass onto upstream
+      - name: Rebase jpass onto upstream master
         run: |
           set -euo pipefail
           echo "jpass commits:"
@@ -115,30 +126,64 @@ jobs:
           echo "::error::the jpass commits no longer apply to upstream master; rebase by hand"
           exit 1
 
+      - name: Apply jpass to the newest upstream release
+        id: release
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RELEASE_DIR" "$RELEASE"
+          cd "$RELEASE_DIR"
+          if ! git cherry-pick upstream/master..jpass; then
+          git cherry-pick --abort
+          echo "::error::the jpass commits no longer apply to upstream $RELEASE; see the README"
+          exit 1
+          fi
+          # jpass.N counts jpass's own changes to what goes into the image, so a
+          # README or workflow edit does not make a new release.
+          last=$(git tag -l "$RELEASE-jpass.*" | sort -V | tail -n 1)
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- . ':(exclude).github'; then
+          echo "$last already holds this content; no new release"
+          echo "version=" >> "$GITHUB_OUTPUT"
+          exit 0
+          fi
+          n=$(( ${last##*-jpass.} + 1 ))
+          [ -n "$last" ] || n=1
+          echo "new release: $RELEASE-jpass.$n"
+          echo "version=$RELEASE-jpass.$n" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust
         working-directory: server
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
-      - name: Clippy
+      - name: Clippy (master)
         working-directory: server
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
+      - name: Test (master)
         working-directory: server
         run: |
           read -ra skip <<< "$SKIP_TESTS"
           cargo test --locked -- "${skip[@]}"
+      - name: Clippy (release)
+        if: steps.release.outputs.version != ''
+        working-directory: ${{ env.RELEASE_DIR }}/server
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test (release)
+        if: steps.release.outputs.version != ''
+        working-directory: ${{ env.RELEASE_DIR }}/server
+        run: |
+          read -ra skip <<< "$SKIP_TESTS"
+          cargo test --locked -- "${skip[@]}"
 
-      - name: Push master and jpass
-        id: push
+      - name: Push master, jpass and release
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
           git push origin upstream/master:refs/heads/master
           git push --force-with-lease=jpass:"$(git rev-parse origin/jpass)" origin HEAD:jpass
-          sha=$(git rev-parse HEAD)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "tag=sha-${sha::7}" >> "$GITHUB_OUTPUT"
+          # The release branch holds the newest release build's source.
+          if [ -n "$VERSION" ]; then git -C "$RELEASE_DIR" push --force origin HEAD:refs/heads/release; fi
 
       - name: Keep upstream's own workflows switched off
         # They publish to upstream's Docker Hub and website, which this fork
@@ -152,62 +197,116 @@ jobs:
           gh workflow disable "$(basename "$path")" || true
           done
 
-      - name: Is this commit published already?
-        id: exists
+      - name: Choose what to build
+        id: targets
         env:
-          TAG: ${{ steps.push.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
           FORCE: ${{ github.event_name == 'push' || inputs.rebuild == true }}
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
-          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          build=true
-          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then build=false; fi
-          echo "build $IMAGE:$TAG: $build"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          targets='[]'
+          up=$(git rev-parse --short=7 upstream/master)
+          if [ "$FORCE" = true ] || ! docker buildx imagetools inspect "$IMAGE:next-$up" >/dev/null 2>&1; then
+          next=$(jq -nc --arg ref "$(git rev-parse HEAD)" --arg v "next-$up-jpass" --arg tags "next next-$up" \
+          '{kind: "next", ref: $ref, version: $v, tags: $tags}')
+          targets=$(jq -c --argjson t "$next" '. + [$t]' <<< "$targets")
+          fi
+          if [ -n "$VERSION" ]; then
+          rel=$(jq -nc --arg ref "$(git -C "$RELEASE_DIR" rev-parse HEAD)" --arg v "$VERSION" --arg tags "$VERSION $RELEASE-jpass latest" \
+          --arg upstream "$RELEASE" '{kind: "release", ref: $ref, version: $v, tags: $tags, upstream: $upstream}')
+          targets=$(jq -c --argjson t "$rel" '. + [$t]' <<< "$targets")
+          fi
+          echo "targets: $targets"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
   image:
-    name: Build and test image (${{ matrix.arch }})
+    name: Build and test ${{ matrix.target.version }} (${{ matrix.platform.arch }})
     needs: sync
-    if: needs.sync.outputs.build == 'true'
+    if: needs.sync.outputs.targets != '[]'
     strategy:
       matrix:
-        include:
+        target: ${{ fromJSON(needs.sync.outputs.targets) }}
+        platform:
           - arch: amd64
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
       packages: write
+    env:
+      ARCH_IMAGE: ghcr.io/jpar99/jpass:${{ matrix.target.version }}-${{ matrix.platform.arch }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.sync.outputs.sha }}
+          ref: ${{ matrix.target.ref }}
       - name: Build upstream image
-        run: docker build --build-arg VERSION="jpass-${{ needs.sync.outputs.sha }}" -t jpass-upstream .
+        run: docker build --build-arg VERSION="${{ matrix.target.version }}" -t jpass-upstream .
       - name: Build jpass image
-        run: docker build -f jpass/Dockerfile --build-arg BASE_IMAGE=jpass-upstream -t "$IMAGE:${{ needs.sync.outputs.tag }}-${{ matrix.arch }}" .
+        run: docker build -f jpass/Dockerfile --build-arg BASE_IMAGE=jpass-upstream -t "$ARCH_IMAGE" .
       - name: Smoke test
-        run: jpass/smoke-test.sh "$IMAGE:${{ needs.sync.outputs.tag }}-${{ matrix.arch }}"
+        run: jpass/smoke-test.sh "$ARCH_IMAGE"
       - name: Push
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker push "$IMAGE:${{ needs.sync.outputs.tag }}-${{ matrix.arch }}"
+          docker push "$ARCH_IMAGE"
 
   publish:
-    name: Publish multi-arch image
+    name: Publish ${{ matrix.target.version }}
     needs: [sync, image]
+    strategy:
+      matrix:
+        target: ${{ fromJSON(needs.sync.outputs.targets) }}
     runs-on: ubuntu-latest
     permissions:
+      contents: write
       packages: write
+    env:
+      VERSION: ${{ matrix.target.version }}
+      TAGS: ${{ matrix.target.tags }}
+      REF: ${{ matrix.target.ref }}
     steps:
-      - name: Tag latest
-        env:
-          TAG: ${{ needs.sync.outputs.tag }}
+      - name: Tag the multi-arch image
         run: |
+          set -euo pipefail
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
-          docker buildx imagetools inspect "$IMAGE:latest"
+          args=()
+          for tag in $TAGS; do args+=(-t "$IMAGE:$tag"); done
+          docker buildx imagetools create "${args[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+      - uses: actions/checkout@v7
+        if: matrix.target.kind == 'release'
+        with:
+          ref: ${{ matrix.target.ref }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+      - name: Tag and release ${{ matrix.target.version }}
+        if: matrix.target.kind == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ matrix.target.upstream }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags "$UPSTREAM" "refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+          git tag "$VERSION" "$REF"
+          git push origin "refs/tags/$VERSION"
+          notes=$(mktemp)
+          {
+          echo "jpass build of [Yopass $UPSTREAM_TAG](https://github.com/jhaals/yopass/releases/tag/$UPSTREAM_TAG) with every feature unlocked."
+          echo
+          echo '```sh'
+          echo "docker pull $IMAGE:$VERSION"
+          echo '```'
+          echo
+          echo "jpass commits on top of upstream $UPSTREAM_TAG:"
+          echo
+          git log --format='- %s' "$UPSTREAM_TAG..$REF"
+          } > "$notes"
+          gh release create "$VERSION" --verify-tag --latest --title "$VERSION" --notes-file "$notes"
 
   report:
     name: Report a failure
