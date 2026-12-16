@@ -10,9 +10,11 @@ FROM ${BASE_IMAGE} AS upstream
 FROM busybox:stable AS brand
 COPY --from=upstream /public /public
 COPY jpass/branding/ /branding/
-# The tab title before the app loads; APP_NAME below sets it once it has.
-RUN sed -i 's|<title>[^<]*</title>|<title>jpass: Share Secrets Securely</title>|' /public/index.html \
-    && grep -q '<title>jpass' /public/index.html \
+# The title link previews show, since they never run the app. Neutral, so a
+# deployment with its own APP_NAME is not previewed as jpass or Yopass; the app
+# sets the tab title to APP_NAME once it loads.
+RUN sed -i 's|<title>[^<]*</title>|<title>Share Secrets Securely</title>|' /public/index.html \
+    && grep -q '<title>Share Secrets Securely</title>' /public/index.html \
     && cp /branding/jpass.svg /branding/favicon.svg /branding/favicon.ico \
        /branding/apple-touch-icon.png /public/
 
