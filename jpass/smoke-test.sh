@@ -55,7 +55,8 @@ expect MAX_FILE_SIZE '"10MB"'
 expect READ_RECEIPTS true
 expect SECRET_REQUESTS true
 
-curl -fsS "http://127.0.0.1:$port/" | grep -q '<title>jpass' || fail "page title is not jpass"
+# What a link preview shows: it must not name jpass or Yopass.
+curl -fsS "http://127.0.0.1:$port/" | grep -q '<title>Share Secrets Securely</title>' || fail "page title is not the neutral one"
 echo "ok: page title"
 curl -fsS -o /dev/null "http://127.0.0.1:$port/jpass.svg" || fail "/jpass.svg is missing"
 echo "ok: logo served"
